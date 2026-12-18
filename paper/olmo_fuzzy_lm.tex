@@ -1,0 +1,307 @@
+\documentclass{article}
+
+% NeurIPS-style formatting
+\usepackage[final]{neurips_2023}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\usepackage{xcolor}
+
+\title{Fuzzy Self-Attention in Decoder-Only Language Models:\\
+Extending Gaussian and Triangular Membership Functions\\
+to an OLMo-Faithful Architecture}
+
+\author{%
+  Abdelelah Ashour \\
+  Independent Research \\
+  \texttt{eng.abdelelah@gmail.com} \\
+}
+
+\begin{document}
+
+\maketitle
+
+% ─────────────────────────────────────────────
+\begin{abstract}
+Prior work introduced Fuzzy Self-Attention (FSA), which replaces scaled dot-product similarity and softmax normalization with L2-distance-based Gaussian (FSA-G) or triangular (FSA-T) membership functions. That evaluation was limited to encoder-only sentiment classification (SST-2). We extend FSA to \emph{decoder-only causal language modelling} using an architecture faithful to AllenAI's OLMo: RMSNorm pre-normalisation, Rotary Position Embeddings (RoPE), SwiGLU feed-forward networks, and no linear projection biases. We train a 10M-parameter OLMo-Mini model on WikiText-2 for 5 epochs and compare all three attention mechanisms under identical conditions. FSA-G achieves the best validation perplexity of \textbf{358.3} versus 367.9 for the standard baseline ($-$9.6 PPL, $-$2.6\%), confirming that non-competitive defuzzification benefits language modelling. FSA-T falls below the baseline at 376.1 PPL, revealing a task-specific failure mode: its hard-zero cutoff suppresses long-range causal context. We also characterise the speed/accuracy trade-off: the fuzzy kernel is $\approx$42\% slower per forward pass, and we discuss paths toward closing this gap. Unlike the SST-2 result---where FSA-G heads in upper layers learned higher $\sigma$ (broader receptive fields) than lower layers---all four layers here converge to narrow, homogeneous $\sigma \approx 0.63$, suggesting that causal next-token prediction is a uniformly local task at every layer.
+\end{abstract}
+
+% ─────────────────────────────────────────────
+\section{Introduction}
+\label{sec:intro}
+
+Standard transformer self-attention \cite{vaswani2017attention} computes pairwise token similarities via scaled dot products and normalizes them with a competitive softmax operator. Softmax's mutual-inhibition property means that strengthening one weight necessarily weakens the others, which may suppress equally relevant tokens in tasks where multiple positions carry signal simultaneously. Fuzzy Self-Attention (FSA) \cite{ashour2024fsa} replaces these two primitives with fuzzy-logic analogues: L2 distance as the similarity measure and Gaussian (FSA-G) or triangular (FSA-T) membership functions as the weighting kernel. Defuzzification via weighted average is non-competitive, letting a query attend to many keys without mutual suppression.
+
+The original FSA evaluation was restricted to a 2-layer encoder-only transformer trained for sentiment classification on SST-2. Three questions remain open:
+
+\begin{enumerate}
+  \item Does FSA-G's advantage transfer to \textbf{causal language modelling}, where every prediction must respect strict left-to-right order?
+  \item Does FSA-T's hard-zero sparsity hurt performance when long-range context is essential (as it is in LM, unlike classification)?
+  \item Does the \textbf{emergent layer hierarchy} in learned $\sigma$ values (lower layers sharper, upper layers broader) replicate in a deeper decoder, or was it an artefact of the classification setting?
+\end{enumerate}
+
+We answer all three by training an OLMo-faithful \cite{groeneveld2024olmo} 10M-parameter decoder on WikiText-2 \cite{merity2016pointer}. Our contributions are:
+
+\begin{enumerate}
+  \item A causal adaptation of FSA-G and FSA-T that correctly handles the autoregressive mask by zeroing masked positions before defuzzification (not setting to $-\infty$), compatible with RoPE-rotated queries and keys.
+  \item An OLMo-Mini architecture (RMSNorm, RoPE, SwiGLU, no-bias projections, weight-tied token embedding and lm\_head) as a faithful small-scale testbed.
+  \item Comprehensive results: perplexity, loss, learned fuzziness parameters per head/layer, and kernel latency.
+\end{enumerate}
+
+% ─────────────────────────────────────────────
+\section{Background}
+\label{sec:background}
+
+\subsection{Fuzzy Self-Attention (FSA)}
+
+We briefly recap the FSA formulation from \citet{ashour2024fsa}. Given per-head queries $q \in \mathbb{R}^{B \times H \times S \times d_h}$ and keys $k$, the scaled squared L2 distance is:
+\begin{align}
+  \text{dist}^2(q_i, k_j) = \frac{\|q_i - k_j\|^2}{d_h}, \label{eq:dist}
+\end{align}
+computed efficiently via $\|q-k\|^2 = \|q\|^2 + \|k\|^2 - 2q \cdot k^\top$ to avoid materialising the difference tensor.
+
+\textbf{FSA-G} uses a Gaussian membership function with per-head learnable $\sigma_h > 0$:
+\begin{align}
+  \mu_h(q_i, k_j) = \exp\!\left(-\frac{\text{dist}^2(q_i, k_j)}{2\sigma_h^2}\right) \in (0,1],
+\end{align}
+and defuzzification weights: $w_{ij} = \mu_{ij} / (\sum_j \mu_{ij} + \varepsilon)$.
+
+\textbf{FSA-T} replaces the Gaussian with a triangular membership of learned per-head width $w_h$:
+\begin{align}
+  \mu_h(q_i, k_j) = \operatorname{ReLU}\!\left(1 - \frac{\sqrt{\text{dist}^2(q_i, k_j) + \varepsilon}}{w_h}\right),
+\end{align}
+producing \emph{exactly zero} beyond distance $w_h$ (hard sparsity).
+
+\subsection{OLMo Architecture}
+
+OLMo \cite{groeneveld2024olmo} is a fully open GPT-style decoder-only language model with the following design choices over a vanilla Transformer:
+
+\textbf{RMSNorm} \cite{zhang2019root}: normalises by the root-mean-square instead of mean and variance, with a learned scale but no learned bias:
+\begin{align}
+  \operatorname{RMSNorm}(x) = \frac{x}{\sqrt{\frac{1}{d}\|x\|^2 + \varepsilon}} \cdot \gamma.
+\end{align}
+
+\textbf{Rotary Position Embeddings (RoPE)} \cite{su2021roformer}: encodes position by rotating query and key vectors in 2D subspaces. Unlike absolute learned embeddings, RoPE induces a relative position bias directly in the attention score and generalises to unseen sequence lengths.
+
+\textbf{SwiGLU} \cite{shazeer2020glu}: a gated feed-forward variant replacing the standard $\operatorname{ReLU}(W_1 x) W_2$ with:
+\begin{align}
+  \operatorname{SwiGLU}(x) = W_2\!\left(\operatorname{SiLU}(W_1 x) \odot W_3 x\right),
+\end{align}
+using three projections with no bias and inner dimension $d_\text{ffn} \approx \nicefrac{8}{3}d$.
+
+\textbf{No projection bias}: all query/key/value and feed-forward projections omit bias terms, following OLMo's empirical finding that biases do not improve LM perplexity.
+
+\textbf{Weight tying}: the token embedding matrix and the lm\_head projection share weights, reducing parameters and regularising the output vocabulary distribution.
+
+% ─────────────────────────────────────────────
+\section{Method: Causal FSA on OLMo-Mini}
+\label{sec:method}
+
+\subsection{OLMo-Mini Architecture}
+
+OLMo-Mini is a parameter-matched, architecture-faithful shrink of OLMo. Table~\ref{tab:arch} lists the shared hyperparameters for all three attention variants.
+
+\begin{table}[h]
+  \centering
+  \caption{OLMo-Mini architecture hyperparameters (identical across variants).}
+  \label{tab:arch}
+  \begin{tabular}{lc}
+    \toprule
+    Hyperparameter & Value \\
+    \midrule
+    Hidden dimension $d$ & 256 \\
+    Attention heads $H$ & 4 ($d_h = 64$) \\
+    Transformer layers $L$ & 4 \\
+    SwiGLU inner dimension $d_\text{ffn}$ & 512 \\
+    Max sequence length & 128 \\
+    Vocabulary size & 29,574 \\
+    Total parameters & 10,194,704 \\
+    Positional encoding & RoPE (base 10,000) \\
+    Normalisation & RMSNorm (pre-norm) \\
+    FFN activation & SwiGLU \\
+    Projection bias & None \\
+    Weight tying & Token emb $\leftrightarrow$ lm\_head \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Adapting FSA for Causal LM}
+
+Two changes are required to bring FSA into the autoregressive setting.
+
+\paragraph{Causal masking.}
+Standard causal attention masks future positions by setting scores to $-\infty$ before softmax, ensuring they receive exactly zero weight. FSA normalises by sum rather than softmax, so masking by $-\infty$ would cause numerical problems. Instead, we set the membership values of future token pairs to $0$ before the defuzzification step:
+\begin{align}
+  \mu_{ij}^\text{masked} = \mu_{ij} \cdot \mathbf{1}[j \le i].
+\end{align}
+Since $\mu \ge 0$ always, masked positions contribute nothing to either the numerator or denominator of the defuzzification. The first token (attending only to itself) always has $\mu=1$ and weight $1$, which is a natural self-reference.
+
+\paragraph{RoPE compatibility.}
+RoPE rotates $q$ and $k$ with position-dependent orthogonal matrices before the similarity computation. Because orthogonal transforms preserve norms (but not inner products), the L2 distance after RoPE encodes both semantic proximity and position: tokens that are semantically similar at appropriate relative positions will have smaller rotated distance. We apply RoPE in the block before passing $q, k$ to the FSA module; no changes are required inside the attention kernel.
+
+\paragraph{QKV separation.}
+The OLMo-Mini block handles all projections ($W^Q, W^K, W^V, W^O$) itself; FSA modules receive pre-projected, pre-RoPE-rotated $q, k, v \in \mathbb{R}^{B \times H \times T \times d_h}$ and return the context tensor of the same shape. This keeps FSA modules architecture-agnostic.
+
+% ─────────────────────────────────────────────
+\section{Experiments}
+\label{sec:experiments}
+
+\subsection{Dataset}
+
+We use WikiText-2 \cite{merity2016pointer} (raw, v1) from the Hugging Face \texttt{datasets} library. Text is tokenised at the word level (lowercase, space-split), with tokens occurring fewer than 3 times replaced by \texttt{<unk>}. The resulting vocabulary has 29,574 entries. All text is flattened into a single stream and split into non-overlapping chunks of length 128; this yields 16,030 training chunks and 1,670 validation chunks.
+
+\subsection{Training}
+
+All three models are trained from scratch under identical conditions:
+
+\begin{itemize}
+  \item Optimiser: AdamW, learning rate $3 \times 10^{-4}$, weight decay $0.01$
+  \item Batch size: 64 sequences of length 128
+  \item Epochs: 5
+  \item Gradient clipping: $\ell_2$-norm $\le 1.0$
+  \item Dropout: 0.1 (attention and residual)
+  \item Random seed: 42
+  \item Hardware: Apple MPS (M-series GPU)
+\end{itemize}
+
+Loss is cross-entropy averaged over non-padding tokens. Perplexity is $\operatorname{PPL} = \exp(\text{loss})$.
+
+% ─────────────────────────────────────────────
+\section{Results}
+\label{sec:results}
+
+\subsection{Language Modelling Perplexity}
+
+\begin{table}[h]
+  \centering
+  \caption{Validation perplexity on WikiText-2 per epoch. \textbf{Bold} = best in row.}
+  \label{tab:ppl}
+  \begin{tabular}{lccccc|c}
+    \toprule
+    \textbf{Model} & \textbf{Ep.1} & \textbf{Ep.2} & \textbf{Ep.3} & \textbf{Ep.4} & \textbf{Ep.5} & \textbf{Best} \\
+    \midrule
+    Standard (baseline)    & 673.1 & 511.6 & 433.4 & 392.9 & 367.9 & 367.9 \\
+    FSA-Gaussian (ours)    & 666.6 & 503.7 & 423.3 & \textbf{382.7} & \textbf{358.3} & \textbf{358.3} \\
+    FSA-Triangular (ours)  & 677.1 & 528.5 & 449.6 & 405.3 & 376.1 & 376.1 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Table~\ref{tab:ppl} reports per-epoch validation perplexity. FSA-G achieves the best perplexity of \textbf{358.3} at epoch 5, surpassing the standard baseline of 367.9 by $-$9.6 PPL ($-$2.6\%). FSA-T is consistently worse than both alternatives, reaching 376.1.
+
+FSA-G leads from epoch 1 and widens its advantage through training. This is consistent with the SST-2 finding, where FSA-G also achieved lower loss from the first epoch. All three models improve monotonically across epochs; we do not observe early-peak behaviour here (unlike SST-2 where FSA-G peaked at epoch 2 then declined slightly).
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/lm_summary.png}
+  \caption{Summary panel: (top-left) validation perplexity curves, (top-right) train/val loss, (bottom-left) learned fuzzy parameters per head, (bottom-right) best validation PPL per variant.}
+  \label{fig:summary}
+\end{figure}
+
+\subsection{Learned Fuzziness Parameters}
+
+\begin{table}[h]
+  \centering
+  \caption{Learned $\sigma$ (FSA-G) and width $w$ (FSA-T) per head across all 4 layers after training.}
+  \label{tab:sigma}
+  \begin{tabular}{llcccc}
+    \toprule
+    \textbf{Variant} & \textbf{Layer} & \textbf{Head 0} & \textbf{Head 1} & \textbf{Head 2} & \textbf{Head 3} \\
+    \midrule
+    FSA-G ($\sigma$) & Layer 0 & 0.663 & 0.665 & 0.634 & 0.640 \\
+                     & Layer 1 & 0.642 & 0.594 & 0.611 & 0.597 \\
+                     & Layer 2 & 0.605 & 0.648 & 0.636 & 0.623 \\
+                     & Layer 3 & 0.649 & 0.658 & 0.594 & 0.635 \\
+    \midrule
+    FSA-T ($w$) & Layer 0 & 1.293 & 1.295 & 1.276 & 1.293 \\
+                & Layer 1 & 1.290 & 1.276 & 1.282 & 1.286 \\
+                & Layer 2 & 1.293 & 1.294 & 1.290 & 1.289 \\
+                & Layer 3 & 1.304 & 1.304 & 1.291 & 1.291 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Table~\ref{tab:sigma} and Figure~\ref{fig:summary} (bottom-left) reveal that in the LM setting:
+
+\textbf{FSA-G}: all heads across all 4 layers converge to a narrow band $\sigma \in [0.59, 0.67]$. There is no detectable layer hierarchy. This contrasts sharply with the SST-2 result ($\sigma_{\text{layer0}} \approx 0.82$, $\sigma_{\text{layer1}} \approx 1.2$). We interpret this as follows: causal next-token prediction is a predominantly \emph{local} task at every layer---to predict the next word, the most informative context is usually the immediately preceding few tokens. All layers therefore converge to a sharp, local receptive field. Classification, by contrast, requires global semantic integration at upper layers, which the learned higher $\sigma$ reflects.
+
+\textbf{FSA-T}: learned widths converge to an almost perfectly homogeneous $w \approx 1.29$ across all heads and layers. The triangular function's hard zero at distance $w_h$ provides only a weak gradient signal once the width has found a safe value that avoids masking too much context.
+
+\subsection{Latency}
+
+\begin{table}[h]
+  \centering
+  \caption{Attention kernel micro-benchmark. Batch=32, H=4, T=128, $d_h$=64, Apple MPS.}
+  \label{tab:latency}
+  \begin{tabular}{lcc}
+    \toprule
+    \textbf{Variant} & \textbf{Median latency} & \textbf{vs.\ Standard} \\
+    \midrule
+    Standard (baseline)  & 1.09 ms & --- \\
+    FSA-G (Gaussian)     & 1.55 ms & +42\% \\
+    FSA-T (Triangular)   & 1.54 ms & +41\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The fuzzy kernel is $\approx$42\% slower per attention call. The overhead stems from computing $\|q\|^2 + \|k\|^2 - 2qk^\top$ (three operations) followed by $\exp(-\cdot/2\sigma^2)$ rather than a single $qk^\top$. Standard attention benefits from years of hardware-optimised BLAS kernels (and FlashAttention on CUDA), while FSA has no fused implementation yet. A fused CUDA kernel for the distance--Gaussian pipeline would likely reduce this overhead significantly.
+
+Averaged per-epoch wall-clock time was 57.8s (standard), 63.2s (FSA-G), and 63.6s (FSA-T) --- the 9--10\% epoch-level overhead is smaller than the kernel-level overhead because the total runtime includes data loading, FFN, and other steps.
+
+% ─────────────────────────────────────────────
+\section{Discussion}
+\label{sec:discussion}
+
+\paragraph{Why FSA-G helps in LM.}
+Softmax's competitive normalization forces a zero-sum trade-off among keys: a word that suddenly becomes very relevant (e.g., the subject of a verb) can only rise in weight by depressing the others. When several tokens are concurrently relevant (as in complex sentences), this suppression degrades the value aggregation. Defuzzification avoids this: a query can hold high membership in many keys simultaneously. The magnitude of the improvement ($-$2.6\% PPL) is modest but consistent across all five epochs, suggesting it is a systematic effect rather than noise.
+
+\paragraph{Why FSA-T fails in LM.}
+Triangular membership produces exactly zero beyond learned radius $w_h$. In language modelling, the subject of a clause may appear many tokens back; cutting it to zero weight discards information that standard attention (and FSA-G) can still exploit. The convergence to a single narrow width ($w \approx 1.29$) across all layers and heads further confirms that the model found it difficult to diversify receptive fields under the hard-zero constraint.
+
+\paragraph{No layer hierarchy in LM.}
+In the SST-2 experiment, lower layers learned sharper $\sigma$ and upper layers learned broader $\sigma$, reproducing the well-known probing finding that lower transformer layers encode local/syntactic features and upper layers encode global/semantic ones \cite{tenney2019bert}. In a causal LM, all layers face the same local prediction objective; the task does not reward breadth at upper layers, and so none develops it.
+
+\paragraph{Comparison with original FSA results.}
+
+\begin{table}[h]
+  \centering
+  \caption{FSA-G vs.\ standard attention on two tasks and architectures.}
+  \label{tab:comparison}
+  \begin{tabular}{lllcc}
+    \toprule
+    \textbf{Task} & \textbf{Architecture} & \textbf{Metric} & \textbf{Standard} & \textbf{FSA-G} \\
+    \midrule
+    SST-2 (classification) & 2-layer encoder & Val. accuracy & 80.9\% & \textbf{82.0\%} (+1.1 pp) \\
+    WikiText-2 (LM)        & 4-layer OLMo-mini decoder & Val. PPL & 367.9 & \textbf{358.3} ($-$2.6\%) \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Across both tasks and both architectures, FSA-G is consistently superior. This cross-task consistency strengthens the evidence that the benefit is mechanistic (non-competitive normalization) rather than task-specific.
+
+\paragraph{Limitations.}
+Our model has 10M parameters and is trained for 5 epochs. At this scale, perplexity values are high and results may not transfer to larger models. We evaluate on a single dataset with a single seed. The 42\% per-call latency overhead is a practical concern at inference scale. We do not evaluate on downstream tasks, generation quality, or long-context benchmarks.
+
+\paragraph{Future work.}
+(1)~Scaling to 100M–1B parameters with pre-training to test whether the PPL gap grows or shrinks. (2)~A fused CUDA kernel for the distance--Gaussian pipeline to reduce latency overhead. (3)~Per-head $\sigma$ decay schedule during training, analogous to learning-rate warm-up. (4)~Combining FSA-G with FlashAttention's tiling strategy for sub-quadratic memory.
+
+% ─────────────────────────────────────────────
+\section{Conclusion}
+\label{sec:conclusion}
+
+We extended Fuzzy Self-Attention (FSA) to a decoder-only causal language model with an architecture faithful to OLMo. FSA-G achieves $-$9.6 PPL ($-$2.6\%) over the standard baseline on WikiText-2, confirming that non-competitive defuzzification benefits language modelling as well as classification. FSA-T fails in the LM setting due to its hard-zero cutoff suppressing long-range dependencies. The learned $\sigma$ values reveal that causal LM is a uniformly local task---all layers converge to a narrow, homogeneous receptive field---in contrast to the layer hierarchy observed on classification. The 42\% kernel latency overhead is the primary practical barrier to adoption, motivating fused implementations as the most impactful engineering target.
+
+% ─────────────────────────────────────────────
+\bibliographystyle{abbrvnat}
+\bibliography{references}
+
+\end{document}
